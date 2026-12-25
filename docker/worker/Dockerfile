@@ -21,8 +21,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -p /usr/local/gcc-9.2.0/bin \
     && ln -s /usr/bin/g++ /usr/local/gcc-9.2.0/bin/g++ \
     && ln -s /usr/bin/gcc /usr/local/gcc-9.2.0/bin/gcc \
-    && ln -s /usr/lib/x86_64-linux-gnu /usr/local/gcc-9.2.0/lib64 \
-    && ln -s /usr/lib/jvm/java-17-openjdk-amd64 /usr/local/jdk17
+    && ln -s "/usr/lib/$(gcc -print-multiarch)" /usr/local/gcc-9.2.0/lib64 \
+    && ln -s "/usr/lib/jvm/java-17-openjdk-$(dpkg --print-architecture)" /usr/local/jdk17
 
 # ── 2. Node.js 20 (app runtime) ────────────────────────────────────────────
 RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
@@ -49,11 +49,13 @@ RUN mkdir -p /usr/local/lib/java \
 # ── 3c. Precompiled <bits/stdc++.h> ─────────────────────────────────────────
 # Used through -I/usr/local/include/pch in src/languages/cpp.js. The flags here
 # must match that compile_cmd: on any mismatch g++ silently falls back to the
-# normal header, which is correct but slow.
+# normal header, which is correct but slow. So they come from the same file.
+COPY src/languages/gccFlags.js /tmp/gccFlags.mjs
 RUN mkdir -p /usr/local/include/pch/bits \
-    && g++ -O2 -std=c++17 -x c++-header \
+    && g++ $(node -e 'import("/tmp/gccFlags.mjs").then((m) => console.log(m.GCC_FLAGS))') -std=c++17 -x c++-header \
        "$(find /usr/include -path '*/bits/stdc++.h' -print -quit)" \
-       -o /usr/local/include/pch/bits/stdc++.h.gch
+       -o /usr/local/include/pch/bits/stdc++.h.gch \
+    && rm /tmp/gccFlags.mjs
 
 # ── 3d. Class-data archive for faster javac startup ─────────────────────────
 # Used through -XX:SharedArchiveFile in src/languages/java.js.

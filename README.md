@@ -434,10 +434,29 @@ Tags pushed: `latest` (main), the git tag (`v1.2.3`), and the short SHA.
 Both repositories must exist on Docker Hub (or the account must allow
 auto-creation) before the first push.
 
-Images are built for **linux/amd64 only**. `docker/worker/Dockerfile` hardcodes
-`x86_64-linux-gnu` and `java-17-openjdk-amd64`, and every mainstream VPS is
-amd64 — but this means the published images will not run on an ARM server or
-an Apple Silicon Mac.
+Images are built for **linux/amd64** (Intel and AMD) and **linux/arm64** (ARM
+servers such as Oracle Ampere and AWS Graviton, and Apple Silicon Macs). Docker
+picks the right one by itself. Each is built and smoke-tested on a GitHub runner
+of its own architecture before anything is published.
+
+### Processor support
+
+CodeBox runs on Intel, AMD and 64-bit ARM processors, with the same setup steps.
+Building the images yourself, as Dokploy does, needs no extra settings either.
+
+After deploying, check every language and verdict on your server:
+
+```bash
+CODEBOX_URL=https://your-codebox AUTH_TOKEN=... node scripts/smoke-test.mjs
+```
+
+C and C++ are compiled so that verdicts match on all of them: `char` is signed,
+an integer division by zero is a runtime error, and `a * b + c` rounds the same.
+Two differences remain on ARM, because the processor itself differs:
+
+- Intel-only code (`immintrin.h`, `#pragma GCC target("avx2")`, x86 inline
+  assembly) does not compile.
+- `long double` is 128 bits and computed in software: more precise, but slower.
 
 ---
 

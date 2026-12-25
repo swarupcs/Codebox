@@ -28,6 +28,9 @@ function allocateBoxId() {
 
 const DEFAULT_FILE_SIZE_KB = 1024;
 
+const SIGTRAP = 5;
+const SIGFPE = 8;
+
 // Output of a failed run is only ever displayed, so it is cut to this length.
 // A successful run keeps all of it (max_file_size is the bound): it is graded,
 // possibly by the client, and a cut would turn a right answer into a wrong one.
@@ -713,6 +716,10 @@ class IsolateExecutor {
    * Map isolate meta to a Judge0-compatible result object.
    */
   buildResult(result, submission) {
+    // Division by zero on ARM, see languages/gccFlags.js
+    if (process.arch === 'arm64' && result.exitSignal === SIGTRAP && submission.language.test_runner === 'native') {
+      result = { ...result, exitSignal: SIGFPE, message: `Caught fatal signal ${SIGFPE}` };
+    }
     const failed = result.isoStatus !== null || result.exitCode !== 0;
     let status;
 
