@@ -6,6 +6,11 @@ import { executeCode, compareOutput } from './jobs/executeCode.js';
 import { getStatusById } from '../languages/index.js';
 import { FINISHED_CHANNEL } from './channels.js';
 
+// Redis runs with noeviction, so results with a lot of output (up to
+// max_file_size) must not pile up for the full TTL and fill it.
+const LARGE_RESULT_LENGTH = 256 * 1024;
+const LARGE_RESULT_TTL = 300;
+
 let redis = null;
 let worker = null;
 
@@ -13,11 +18,11 @@ let worker = null;
  * Update submission result in Redis
  */
 async function updateSubmissionResult(token, result) {
-  await redis.setex(
-    `submission:${token}`,
-    config.cache.resultTtl,
-    JSON.stringify(result)
-  );
+  const json = JSON.stringify(result);
+  const ttl = json.length > LARGE_RESULT_LENGTH
+    ? Math.min(config.cache.resultTtl, LARGE_RESULT_TTL)
+    : config.cache.resultTtl;
+  await redis.setex(`submission:${token}`, ttl, json);
 }
 
 /**
@@ -107,7 +112,8 @@ async function processJob(job) {
     status: result.status.id,
   });
 
-  return result;
+  // Not the result itself: BullMQ would keep a second copy of it in Redis
+  return { status: result.status.id };
 }
 
 /**

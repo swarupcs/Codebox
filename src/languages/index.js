@@ -88,6 +88,11 @@ export function getStatusById(id) {
   return STATUSES[id] || null;
 }
 
+// Verdicts Judge0 has no id for. They keep the closest Judge0 id, so existing
+// clients still treat them as runtime errors, with a more precise description.
+export const MEMORY_LIMIT_EXCEEDED = { id: 12, description: 'Memory Limit Exceeded' };
+export const OUTPUT_LIMIT_EXCEEDED = { id: 8, description: 'Output Limit Exceeded' };
+
 /**
  * Get all statuses
  * @returns {object[]} List of all statuses

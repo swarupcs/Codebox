@@ -1,3 +1,5 @@
+import { NODE_RUN_LIMITS } from './nodeLimits.js';
+
 export default {
   id: 63,
   name: 'JavaScript (Node.js 18.15.0)',
@@ -6,4 +8,5 @@ export default {
   compile_cmd: null,
   run_cmd: 'node main.js',
   image: 'codebox/node:18',
+  ...NODE_RUN_LIMITS,
 };

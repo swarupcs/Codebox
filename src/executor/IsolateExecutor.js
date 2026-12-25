@@ -5,7 +5,7 @@ import path from 'path';
 import { promisify } from 'util';
 import logger from '../utils/logger.js';
 import config from '../utils/config.js';
-import { getStatusById } from '../languages/index.js';
+import { getStatusById, MEMORY_LIMIT_EXCEEDED, OUTPUT_LIMIT_EXCEEDED } from '../languages/index.js';
 import CompileCache from './CompileCache.js';
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +21,38 @@ function allocateBoxId() {
   const id = nextBoxId;
   nextBoxId = (nextBoxId + 1) % 1000;
   return id;
+}
+
+const DEFAULT_FILE_SIZE_KB = 1024;
+
+// Output of a failed run is only ever displayed, so it is cut to this length.
+// A successful run keeps all of it (max_file_size is the bound): it is graded,
+// possibly by the client, and a cut would turn a right answer into a wrong one.
+const MAX_FAILED_OUTPUT_LENGTH = 65536;
+
+// The runtime hit the heap limit we gave it and exited by itself.
+const HEAP_EXHAUSTED = /java\.lang\.OutOfMemoryError|JavaScript heap out of memory/;
+
+function truncate(text) {
+  return text && text.length > MAX_FAILED_OUTPUT_LENGTH
+    ? text.slice(0, MAX_FAILED_OUTPUT_LENGTH) + '\n[truncated]'
+    : text;
+}
+
+/**
+ * Command line that runs the program, with the language's limit-aware flags.
+ * `exec` replaces the shell, so isolate sees the signal that ended the program
+ * (SIGSEGV, SIGFPE, ...) rather than the shell's 128+n exit code.
+ */
+export function buildRunCommand({ language, memory_limit, command_line_arguments }) {
+  let cmd = language.run_cmd;
+  if (language.run_flags) {
+    const heapMb = Math.max(16, Math.floor(memory_limit / 1024) - language.runtime_overhead_mb);
+    const flags = language.run_flags.replace('{heap_mb}', heapMb);
+    cmd = cmd.replace(/^\S+/, (runtime) => `${runtime} ${flags}`);
+  }
+  if (command_line_arguments) cmd += ` ${command_line_arguments}`;
+  return `exec ${cmd}`;
 }
 
 class IsolateExecutor {
@@ -234,19 +266,14 @@ class IsolateExecutor {
    * Run the (already compiled) program against the submission's stdin.
    */
   async run(boxId, workDir, submission) {
-    let runCmd = submission.language.run_cmd;
-    if (submission.command_line_arguments) {
-      runCmd += ` ${submission.command_line_arguments}`;
-    }
-
     const result = await this.runIsolate(boxId, workDir, {
-      cmd: runCmd,
+      cmd: buildRunCommand(submission),
       stdinFile: path.join(workDir, '_stdin.txt'),
       timeLimit: submission.cpu_time_limit,
       wallTimeLimit: submission.wall_time_limit,
       memoryLimit: submission.memory_limit,
       processes: submission.max_processes_and_or_threads,
-      fsize: submission.max_file_size || 1024,
+      fsize: submission.max_file_size || DEFAULT_FILE_SIZE_KB,
     });
 
     return this.buildResult(result, submission);
@@ -323,7 +350,7 @@ class IsolateExecutor {
       wallTimeLimit: submission.wall_time_limit,
       memoryLimit: submission.memory_limit,
       processes: submission.max_processes_and_or_threads,
-      fsize: submission.max_file_size || 1024,
+      fsize: submission.max_file_size || DEFAULT_FILE_SIZE_KB,
     });
 
     return this.buildResult(result, submission);
@@ -331,7 +358,7 @@ class IsolateExecutor {
 
   /**
    * Core isolate invocation.
-   * Returns { stdout, stderr, time, wallTime, memory, exitCode, exitSignal, isoStatus }.
+   * Returns { stdout, stderr, outputLimitHit, time, wallTime, memory, exitCode, exitSignal, isoStatus }.
    */
   async runIsolate(boxId, workDir, opts) {
     const { cmd, stdinFile, timeLimit, wallTimeLimit, memoryLimit, processes, fsize = 10240 } = opts;
@@ -379,15 +406,20 @@ class IsolateExecutor {
     }
 
     // Read outputs from HOST paths
-    let stdout = '';
-    let stderr = '';
-    try { stdout = await fs.readFile(hostStdoutPath, 'utf-8'); } catch { /* empty */ }
-    try { stderr = await fs.readFile(hostStderrPath, 'utf-8'); } catch { /* empty */ }
+    let stdout = Buffer.alloc(0);
+    let stderr = Buffer.alloc(0);
+    try { stdout = await fs.readFile(hostStdoutPath); } catch { /* empty */ }
+    try { stderr = await fs.readFile(hostStderrPath); } catch { /* empty */ }
 
     // Parse meta file (isolate's precise measurements)
     const meta = await this.parseMeta(metaPath);
 
-    return { stdout, stderr, ...meta };
+    return {
+      stdout: stdout.toString('utf-8'),
+      stderr: stderr.toString('utf-8'),
+      outputLimitHit: stdout.length >= fsize * 1024,
+      ...meta,
+    };
   }
 
   /**
@@ -421,7 +453,8 @@ class IsolateExecutor {
         time: meta.time ? parseFloat(meta.time) : null,
         wallTime: meta['time-wall'] ? parseFloat(meta['time-wall']) : null,
         memory: meta['max-rss'] ? parseInt(meta['max-rss']) : (meta['cg-mem'] ? parseInt(meta['cg-mem']) : null),
-        exitCode: meta.exitcode ? parseInt(meta.exitcode) : 0,
+        // No exit code when the program was killed by a signal or a limit
+        exitCode: meta.exitcode ? parseInt(meta.exitcode) : (meta.status ? null : 0),
         exitSignal: meta.exitsig ? parseInt(meta.exitsig) : null,
         isoStatus: meta.status || null,   // RE, SG, TO, XX
         oomKilled: 'cg-oom-killed' in meta,
@@ -466,9 +499,16 @@ class IsolateExecutor {
    * Map isolate meta to a Judge0-compatible result object.
    */
   buildResult(result, submission) {
+    const failed = result.isoStatus !== null || result.exitCode !== 0;
     let status;
 
-    if (result.isoStatus === 'TO') {
+    if (result.outputLimitHit) {
+      // Some runtimes ignore the failed write and exit 0 with output missing
+      status = OUTPUT_LIMIT_EXCEEDED;
+    } else if (failed && result.isoStatus !== 'TO'
+        && (result.oomKilled || HEAP_EXHAUSTED.test(result.stderr))) {
+      status = MEMORY_LIMIT_EXCEEDED;
+    } else if (result.isoStatus === 'TO') {
       status = getStatusById(5);            // Time Limit Exceeded
     } else if (result.isoStatus === 'SG') {
       // Killed by signal
@@ -489,12 +529,8 @@ class IsolateExecutor {
       status = getStatusById(11);           // NZEC
     }
 
-    // Truncate outputs
-    const maxLen = 65536;
-    let stdout = result.stdout || null;
-    let stderr = result.stderr || null;
-    if (stdout && stdout.length > maxLen) stdout = stdout.slice(0, maxLen) + '\n[truncated]';
-    if (stderr && stderr.length > maxLen) stderr = stderr.slice(0, maxLen) + '\n[truncated]';
+    let stdout = status.id === 3 ? result.stdout : truncate(result.stdout);
+    let stderr = truncate(result.stderr);
 
     // Merge stderr into stdout if requested
     if (submission.redirect_stderr_to_stdout) {

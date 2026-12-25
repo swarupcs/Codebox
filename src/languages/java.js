@@ -14,4 +14,10 @@ export default {
   compile_cmd: `javac ${JAVAC_JVM_FLAGS} -cp .:/usr/local/lib/java/* *.java`,
   run_cmd: 'java -cp .:/usr/local/lib/java/* Main',
   image: 'codebox/java:17',
+  // Added after `java` by the isolate executor. The JVM cannot see the sandbox's
+  // memory limit, so without -Xmx it lets garbage pile up until it is killed.
+  // -Xss: 1 MB overflows at ~10k frames; much above 16 MB, endless recursion
+  // runs out of memory before it can report a StackOverflowError.
+  run_flags: '-XX:+UseSerialGC -Xss16m -Xmx{heap_mb}m',
+  runtime_overhead_mb: 37,
 };
