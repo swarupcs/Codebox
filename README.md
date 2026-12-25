@@ -453,6 +453,41 @@ an Apple Silicon Mac.
 | `POST` | `/submissions/batch` | Submit multiple (up to 20) |
 | `GET` | `/submissions/batch?tokens=a,b,c` | Get multiple results |
 
+#### Many test cases in one submission
+
+Send `test_cases` to `POST /submissions` instead of one request per case. The
+code is compiled once and its runtime is started once, so 1,000 small cases
+take about 0.3 to 2 seconds.
+
+```json
+{
+  "language_id": 71,
+  "source_code": "print(int(input()) * 2)",
+  "test_cases": [
+    { "stdin": "1", "expected_output": "2" },
+    { "stdin": "5", "expected_output": "10" }
+  ],
+  "stop_on_first_failure": true
+}
+```
+
+The result has the usual fields, describing the first case that failed (`time`
+and `memory` are the highest of any case), plus:
+
+| Field | Meaning |
+|---|---|
+| `tests_total`, `tests_passed` | Counts |
+| `test_results` | One result per case that ran, in order: `status`, `stdout`, `stderr`, `time`, `memory`, ... |
+
+- `cpu_time_limit`, `memory_limit` and the other limits apply to each case.
+  For Java and Node, `memory` is that of the shared process.
+- All cases together may take `TEST_CASES_TIME_LIMIT` seconds (default 20);
+  after that the result is Time Limit Exceeded. Their output may total 16 MB.
+- Set `stop_on_first_failure` to `false` to run every case.
+- Leave out `expected_output` to compare the outputs yourself.
+- At most `MAX_TEST_CASES` cases (default 1000), within `BODY_LIMIT`.
+- Fast with the isolate executor; the others run the cases one by one.
+
 ### System
 
 | Method | Endpoint | Description |
@@ -531,6 +566,8 @@ ssh -L 3001:localhost:3001 user@your-server
 | `EXECUTOR_TYPE` | `auto` | `auto`, `isolate`, `docker`, or `firecracker` |
 | `WORKER_CONCURRENCY` | `4` (dev) / `2` (prod) | Parallel executions per worker |
 | `COMPILE_CACHE_MAX_MB` | `512` | Disk space for reusing compiled code across test cases (isolate only) |
+| `MAX_TEST_CASES` | `1000` | Most `test_cases` in one submission (API) |
+| `TEST_CASES_TIME_LIMIT` | `20` | Seconds for all `test_cases` of a submission together (worker) |
 | `WORKER_CPUS` | `1.5` | Must not exceed the host's vCPU count |
 | `WORKER_MEMORY` | `4G` | Worker container memory limit |
 | `DEFAULT_CPU_TIME_LIMIT` | `5` | Seconds |

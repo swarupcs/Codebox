@@ -5,5 +5,6 @@ export default {
   source_file: 'main.py',
   compile_cmd: null,
   run_cmd: 'python3 main.py',
+  test_runner: 'python',
   image: 'codebox/python:3.8',
 };

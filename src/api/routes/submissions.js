@@ -58,6 +58,15 @@ function formatSubmission(submission, options = {}) {
     exit_code: submission.exit_code,
     exit_signal: submission.exit_signal,
   };
+  if (submission.tests_total != null) {
+    result.tests_total = submission.tests_total;
+    result.tests_passed = submission.tests_passed;
+    result.test_results = submission.test_results?.map((test) => ({
+      ...test,
+      stdout: encodeIfNeeded(test.stdout, base64Encoded),
+      stderr: encodeIfNeeded(test.stderr, base64Encoded),
+    }));
+  }
 
   return filterFields(result, fields);
 }
@@ -226,8 +235,20 @@ router.post('/', validateSubmission, async (req, res, next) => {
       exit_signal: null,
     };
 
+    let tests = null;
+    if (data.test_cases) {
+      tests = data.test_cases.map((test) => ({
+        stdin: decodeIfNeeded(test.stdin, base64Encoded) || '',
+        expected_output: decodeIfNeeded(test.expected_output, base64Encoded),
+      }));
+      submission.tests_total = tests.length;
+      submission.tests_passed = 0;
+      submission.test_results = [];
+      submission.stop_on_first_failure = data.stop_on_first_failure;
+    }
+
     // Add to queue
-    await addSubmission(submission);
+    await addSubmission(submission, tests);
 
     logger.info({
       event: 'submission_created',

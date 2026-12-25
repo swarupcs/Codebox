@@ -2,7 +2,7 @@ import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 import config from '../utils/config.js';
 import logger from '../utils/logger.js';
-import { FINISHED_CHANNEL } from './channels.js';
+import { FINISHED_CHANNEL, testsKey } from './channels.js';
 
 // Redis connection
 let redis = null;
@@ -76,11 +76,15 @@ export function getQueue() {
 }
 
 /**
- * Add submission to queue and cache
+ * Add submission to queue and cache, with its test cases if it has them
  */
-export async function addSubmission(submission) {
+export async function addSubmission(submission, tests = null) {
   if (!redis || !submissionQueue) {
     throw new Error('Queue not initialized');
+  }
+
+  if (tests) {
+    await redis.setex(testsKey(submission.token), config.cache.resultTtl, JSON.stringify(tests));
   }
 
   // Store initial submission state in Redis

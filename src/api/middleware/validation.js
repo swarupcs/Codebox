@@ -70,6 +70,15 @@ const submissionSchema = Joi.object({
     }),
 });
 
+// A single submission may instead bring many test cases, run after one compile
+const submissionWithTestsSchema = submissionSchema.keys({
+  test_cases: Joi.array().items(Joi.object({
+    stdin: Joi.string().allow('', null).default(''),
+    expected_output: Joi.string().allow('', null).default(null),
+  })).min(1).max(config.execution.maxTestCases),
+  stop_on_first_failure: Joi.boolean().default(true),
+});
+
 // Batch submission validation
 const batchSubmissionSchema = Joi.object({
   submissions: Joi.array().items(submissionSchema).min(1).max(20).required(),
@@ -79,7 +88,7 @@ const batchSubmissionSchema = Joi.object({
  * Validate submission request
  */
 export function validateSubmission(req, res, next) {
-  const { error, value } = submissionSchema.validate(req.body, {
+  const { error, value } = submissionWithTestsSchema.validate(req.body, {
     abortEarly: false,
     stripUnknown: true,
   });

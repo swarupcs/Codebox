@@ -7,6 +7,7 @@ export default {
   source_file: 'main.js',
   compile_cmd: null,
   run_cmd: 'node main.js',
+  test_runner: 'node',
   image: 'codebox/node:18',
   ...NODE_RUN_LIMITS,
 };

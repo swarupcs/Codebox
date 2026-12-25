@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import { createHash } from 'crypto';
+import { constants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
@@ -7,13 +8,15 @@ import logger from '../utils/logger.js';
 import config from '../utils/config.js';
 import { getStatusById, MEMORY_LIMIT_EXCEEDED, OUTPUT_LIMIT_EXCEEDED } from '../languages/index.js';
 import CompileCache from './CompileCache.js';
+import { MAX_TOTAL_OUTPUT_KB, runTestCases, summarizeTestCases } from './testCases.js';
 
 const execFileAsync = promisify(execFile);
 
 const MULTI_FILE_LANGUAGE_ID = 89;
 
 // Per-run files the worker keeps in /box; never part of a cached compile.
-const IO_FILES = ['_stdin.txt', '_stdout.txt', '_stderr.txt'];
+const TESTS_FILE = '_tests.bin';
+const IO_FILES = ['_stdin.txt', '_stdout.txt', '_stderr.txt', TESTS_FILE];
 
 // Atomic box-ID counter (0-999). Safe in single-threaded Node.js event loop.
 let nextBoxId = 0;
@@ -32,6 +35,101 @@ const MAX_FAILED_OUTPUT_LENGTH = 65536;
 
 // The runtime hit the heap limit we gave it and exited by itself.
 const HEAP_EXHAUSTED = /java\.lang\.OutOfMemoryError|JavaScript heap out of memory/;
+
+// Room for the output of one batch, with the runner's own records
+const MAX_BATCH_OUTPUT_KB = MAX_TOTAL_OUTPUT_KB + 1024;
+
+/**
+ * Runners in the worker image that feed many test cases to one process
+ * (docker/worker/runners/README.md).
+ *   isolated      every case has its own process, so its verdicts are final
+ *   extraMemoryKb memory the runner itself needs
+ *   unsupported   code that needs a process of its own (raw stdin, exit hooks, ...)
+ */
+const RUNNERS_DIR = '/usr/local/lib/codebox';
+const TEST_RUNNERS = {
+  native: { isolated: true, extraMemoryKb: 4096 },
+  python: { extraMemoryKb: 8192 },
+  java: {
+    extraMemoryKb: 16384,
+    unsupported: /FileDescriptor|\/dev\/|\/proc\/|System\s*\.\s*console|inheritedChannel|ProcessBuilder|\.\s*exec\s*\(|addShutdownHook|SecurityManager/,
+  },
+  node: {
+    extraMemoryKb: 32768,
+    unsupported: /process\s*\.\s*(on|once|addListener|prependListener|binding|dlopen|kill|abort|chdir|reallyExit)\b|\/dev\/|\/proc\/|child_process|worker_threads|['\"](node:)?(cluster|vm)['\"]|createReadStream|readFile\s*\(|fs\s*\.\s*promises|fs\/promises|\bimport\s*\(/,
+  },
+};
+
+/**
+ * Command line that runs the program once per case in TESTS_FILE.
+ */
+export function buildBatchCommand(submission) {
+  const limits = [
+    TESTS_FILE, submission.cpu_time_limit, submission.wall_time_limit,
+    submission.max_file_size || DEFAULT_FILE_SIZE_KB,
+  ].join(' ');
+  const run = buildRunCommand(submission);
+  switch (submission.language.test_runner) {
+    case 'native': return run.replace(/^exec /, () => `exec ${RUNNERS_DIR}/runmany ${limits} `);
+    case 'python': return run.replace(/^exec python3 /, () => `exec python3 ${RUNNERS_DIR}/runmany.py ${limits} `);
+    case 'node': return run.replace(/ (\S+\.js)/, (_, file) => ` ${RUNNERS_DIR}/runmany.cjs ${limits} ${file}`);
+    case 'java': return run.replace(/ -cp \S+ /, () => ` -Djava.security.manager=allow -cp ${RUNNERS_DIR} RunMany ${limits} `);
+    default: return null;
+  }
+}
+
+/**
+ * Tests as the runners read them: a 4-byte length, then the stdin.
+ */
+export function packTests(tests) {
+  return Buffer.concat(tests.flatMap(({ stdin }) => {
+    const data = Buffer.from(stdin || '', 'utf-8');
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(data.length);
+    return [length, data];
+  }));
+}
+
+/**
+ * Parse the runners' output into results shaped like runIsolate()'s. Stops at
+ * the first incomplete record: the runner was killed while writing it.
+ */
+export function parseBatchOutput(output) {
+  const results = [];
+  let at = 0;
+  for (;;) {
+    const end = output.indexOf(10, at);
+    if (end < 0) break;
+    const header = /^#case (OK|RE|SG|TO|ML) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$/.exec(output.toString('latin1', at, end));
+    if (!header) break;
+    const kind = header[1];
+    const [code, cpu, wall, memory, outLength, errLength] = header.slice(2).map(Number);
+    const outEnd = end + 1 + outLength;
+    if (outEnd + errLength > output.length) break;
+    const signal = kind === 'SG' || kind === 'ML';
+    results.push({
+      stdout: output.toString('utf-8', end + 1, outEnd),
+      stderr: output.toString('utf-8', outEnd, outEnd + errLength),
+      outputBytes: outLength,
+      time: cpu / 1e6,
+      wallTime: wall / 1e6,
+      memory: memory || null,
+      exitCode: signal || kind === 'TO' ? null : code,
+      exitSignal: signal ? code : null,
+      isoStatus: { OK: null, RE: 'RE', SG: 'SG', TO: 'TO', ML: 'SG' }[kind],
+      oomKilled: kind === 'ML',
+      message: {
+        OK: null,
+        RE: `Exited with error status ${code}`,
+        SG: `Caught fatal signal ${code}`,
+        TO: 'Time limit exceeded',
+        ML: `Caught fatal signal ${code}`,
+      }[kind],
+    });
+    at = outEnd + errLength;
+  }
+  return results;
+}
 
 function truncate(text) {
   return text && text.length > MAX_FAILED_OUTPUT_LENGTH
@@ -73,7 +171,9 @@ class IsolateExecutor {
       // Without source_code the ZIP may carry its own run script, which is only
       // known after extraction, so those submissions are not cached.
       if (language.compile_cmd && submission.source_code) {
-        return await this.executeCompiled(submission);
+        return await this.withCompiled(submission, (failure, inBox) => (
+          failure || inBox(submission.stdin, (boxId, workDir) => this.run(boxId, workDir, submission))
+        ));
       }
       return await this.withBox((boxId, workDir) => this.executeInBox(boxId, workDir, submission));
     } catch (error) {
@@ -98,6 +198,71 @@ class IsolateExecutor {
   }
 
   /**
+   * Execute a submission against many test cases, compiling it at most once.
+   */
+  async executeTests(submission, tests) {
+    const seconds = config.execution.testCasesTimeLimit;
+    const options = { stopOnFailure: submission.stop_on_first_failure !== false, seconds };
+    const { language } = submission;
+    const runner = TEST_RUNNERS[language.test_runner];
+
+    if (!runner || !submission.source_code) {
+      const runOne = ({ stdin }) => this.execute({ ...submission, stdin });
+      return summarizeTestCases(tests, await runTestCases(tests, { ...options, runOne }), seconds);
+    }
+
+    // Interpreted languages have nothing to compile; every sandbox gets the source
+    const withProgram = language.compile_cmd
+      ? (fn) => this.withCompiled(submission, fn)
+      : (fn) => fn(null, (stdin, use) => this.withBox(async (boxId, workDir) => {
+        await this.writeInputs(workDir, { ...submission, stdin });
+        return use(boxId, workDir);
+      }));
+
+    return withProgram(async (failure, inBox) => {
+      if (failure) return summarizeTestCases(tests, { results: [failure] }, seconds);
+
+      const runOne = ({ stdin }) => inBox(stdin, (boxId, workDir) => this.run(boxId, workDir, submission));
+      const runBatch = runner.unsupported?.test(submission.source_code) ? null
+        : (group, left) => this.runBatch(inBox, submission, runner, group, left);
+      const outcome = await runTestCases(tests, { ...options, runOne, runBatch, isolated: runner.isolated });
+      logger.info({
+        event: 'test_cases_completed',
+        token: submission.token,
+        batched: Boolean(runBatch),
+        run: outcome.results.length,
+        total: tests.length,
+      });
+      return summarizeTestCases(tests, outcome, seconds);
+    });
+  }
+
+  /**
+   * Run test cases in one sandbox. Returns the results of the leading cases
+   * that finished; the caller runs the next one on its own.
+   */
+  async runBatch(inBox, submission, runner, tests, seconds) {
+    const result = await inBox('', async (boxId, workDir) => {
+      await fs.writeFile(path.join(workDir, TESTS_FILE), packTests(tests), { flag: 'wx' });
+      return this.runIsolate(boxId, workDir, {
+        cmd: buildBatchCommand(submission),
+        timeLimit: seconds,
+        wallTimeLimit: seconds,
+        memoryLimit: submission.memory_limit + runner.extraMemoryKb,
+        processes: submission.max_processes_and_or_threads + 10,
+        fsize: MAX_BATCH_OUTPUT_KB,
+        raw: true,
+      });
+    });
+    const fsize = (submission.max_file_size || DEFAULT_FILE_SIZE_KB) * 1024;
+    return parseBatchOutput(result.stdout).slice(0, tests.length).map((item) => this.buildResult({
+      ...item,
+      memory: item.memory ?? result.memory,
+      outputLimitHit: item.outputBytes >= fsize,
+    }, submission));
+  }
+
+  /**
    * Init a sandbox, hand it to `fn`, and always clean it up.
    */
   async withBox(fn) {
@@ -118,10 +283,11 @@ class IsolateExecutor {
 
   /**
    * Compiled language: compile in one sandbox (or reuse an earlier compile),
-   * then run in a fresh one. The cached files are saved before any submitted
+   * then run in fresh ones: `fn(failure, inBox)` gets the compile failure, or
+   * `inBox(stdin, use)`, which runs `use(boxId, workDir)` in one. The cached files are saved before any submitted
    * code has run and are only ever copied out, so a run cannot alter them.
    */
-  async executeCompiled(submission) {
+  async withCompiled(submission, fn) {
     return this.compileCache.use(
       this.compileKey(submission),
       (cacheDir) => this.withBox(async (boxId, workDir) => {
@@ -135,15 +301,15 @@ class IsolateExecutor {
       }),
       async ({ dir, failure, hit }) => {
         logger.info({ event: 'compile_cache', token: submission.token, hit });
-        if (failure) return { ...failure };
+        if (failure) return fn({ ...failure });
 
-        return this.withBox(async (boxId, workDir) => {
+        return fn(null, (stdin, use) => this.withBox(async (boxId, workDir) => {
           // stdin goes first: the cache never contains IO_FILES, so nothing
           // from the submission (e.g. a symlink) can redirect this write.
-          await this.writeStdin(workDir, submission);
+          await this.writeStdin(workDir, { stdin });
           await this.copyDir(dir, workDir);
-          return this.run(boxId, workDir, submission);
-        });
+          return use(boxId, workDir);
+        }));
       },
     );
   }
@@ -359,9 +525,10 @@ class IsolateExecutor {
   /**
    * Core isolate invocation.
    * Returns { stdout, stderr, outputLimitHit, time, wallTime, memory, exitCode, exitSignal, isoStatus }.
+   * With `raw`, stdout is a Buffer.
    */
   async runIsolate(boxId, workDir, opts) {
-    const { cmd, stdinFile, timeLimit, wallTimeLimit, memoryLimit, processes, fsize = 10240 } = opts;
+    const { cmd, stdinFile, timeLimit, wallTimeLimit, memoryLimit, processes, fsize = 10240, raw = false } = opts;
 
     const metaPath = `/tmp/isolate-meta-${boxId}.txt`;
 
@@ -406,20 +573,34 @@ class IsolateExecutor {
     }
 
     // Read outputs from HOST paths
-    let stdout = Buffer.alloc(0);
-    let stderr = Buffer.alloc(0);
-    try { stdout = await fs.readFile(hostStdoutPath); } catch { /* empty */ }
-    try { stderr = await fs.readFile(hostStderrPath); } catch { /* empty */ }
+    const stdout = await this.readOutput(hostStdoutPath);
+    const stderr = await this.readOutput(hostStderrPath);
 
     // Parse meta file (isolate's precise measurements)
     const meta = await this.parseMeta(metaPath);
 
     return {
-      stdout: stdout.toString('utf-8'),
+      stdout: raw ? stdout : stdout.toString('utf-8'),
       stderr: stderr.toString('utf-8'),
       outputLimitHit: stdout.length >= fsize * 1024,
       ...meta,
     };
+  }
+
+  /**
+   * Read a file the sandboxed program could have replaced. Never follows a
+   * symlink (it could point at a file of this container) or waits on a FIFO.
+   */
+  async readOutput(file) {
+    let handle;
+    try {
+      handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      return (await handle.stat()).isFile() ? await handle.readFile() : Buffer.alloc(0);
+    } catch {
+      return Buffer.alloc(0);
+    } finally {
+      await handle?.close();
+    }
   }
 
   /**

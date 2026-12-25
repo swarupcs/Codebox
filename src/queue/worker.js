@@ -4,7 +4,7 @@ import config from '../utils/config.js';
 import logger from '../utils/logger.js';
 import { executeCode, compareOutput } from './jobs/executeCode.js';
 import { getStatusById } from '../languages/index.js';
-import { FINISHED_CHANNEL } from './channels.js';
+import { FINISHED_CHANNEL, testsKey } from './channels.js';
 
 // Redis runs with noeviction, so results with a lot of output (up to
 // max_file_size) must not pile up for the full TTL and fill it.
@@ -87,10 +87,17 @@ async function processJob(job) {
   });
 
   // Execute the code
-  let result = await executeCode(submission);
+  let result;
+  if (submission.tests_total) {
+    const tests = await redis.get(testsKey(token));
+    if (!tests) throw new Error('Test cases expired before the submission ran');
+    result = await executeCode(submission, JSON.parse(tests));
+  } else {
+    result = await executeCode(submission);
+  }
 
   // Check expected output if provided
-  if (submission.expected_output && result.status.id === 3) {
+  if (!submission.tests_total && submission.expected_output && result.status.id === 3) {
     const matches = compareOutput(result.stdout, submission.expected_output);
     if (matches === false) {
       result.status = getStatusById(4); // Wrong Answer
@@ -99,6 +106,7 @@ async function processJob(job) {
 
   // Store final result
   await finishSubmission(token, result);
+  if (submission.tests_total) await redis.del(testsKey(token));
 
   // Send callback if configured
   if (submission.callback_url) {

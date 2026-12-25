@@ -26,6 +26,9 @@ const config = {
     maxSourceSize: parseInt(process.env.MAX_SOURCE_SIZE) || 65536,
     maxAdditionalFilesSize: parseInt(process.env.MAX_ADDITIONAL_FILES_SIZE) || 2097152, // 2MB base64
     defaultStackLimit: parseInt(process.env.DEFAULT_STACK_LIMIT) || 64000,
+    // Submissions with test_cases: how many, and seconds for all of them together
+    maxTestCases: parseInt(process.env.MAX_TEST_CASES) || 1000,
+    testCasesTimeLimit: parseInt(process.env.TEST_CASES_TIME_LIMIT) || 20,
     compileCpuTimeLimit: parseInt(process.env.COMPILE_CPU_TIME_LIMIT) || 15,
     compileWallTimeLimit: parseInt(process.env.COMPILE_WALL_TIME_LIMIT) || 30,
   },

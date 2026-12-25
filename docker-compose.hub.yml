@@ -44,6 +44,7 @@ services:
       - "AUTH_TOKEN=${AUTH_TOKEN:?AUTH_TOKEN must be set - an empty token disables auth entirely}"
       - PORT=3000
       - BODY_LIMIT=50mb
+      - MAX_TEST_CASES=${MAX_TEST_CASES:-1000}
       - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-200}
     depends_on:
       - redis
@@ -70,6 +71,7 @@ services:
       - MAX_MEMORY_LIMIT=${MAX_MEMORY_LIMIT:-512000}
       - RESULT_CACHE_TTL=${RESULT_CACHE_TTL:-1800}
       - COMPILE_CACHE_MAX_MB=${COMPILE_CACHE_MAX_MB:-512}
+      - TEST_CASES_TIME_LIMIT=${TEST_CASES_TIME_LIMIT:-20}
     depends_on:
       - redis
     restart: always

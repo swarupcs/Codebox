@@ -1,14 +1,17 @@
 import { getStatusById } from '../../languages/index.js';
 import { getExecutor, getExecutorType } from '../../executor/ExecutorFactory.js';
 import { analyzeCode } from '../../security/codeAnalyzer.js';
+import { runTestCases, summarizeTestCases } from '../../executor/testCases.js';
+import config from '../../utils/config.js';
 import logger from '../../utils/logger.js';
 
 /**
  * Execute code submission job
  * @param {object} submission - The submission data
+ * @param {Array|null} tests - Test cases to run instead of submission.stdin
  * @returns {object} Execution result
  */
-export async function executeCode(submission) {
+export async function executeCode(submission, tests = null) {
   const executor = getExecutor();
   const executorType = getExecutorType();
 
@@ -47,7 +50,9 @@ export async function executeCode(submission) {
   const startTime = Date.now();
 
   try {
-    const result = await executor.execute(submission);
+    const result = tests
+      ? await executeTests(executor, submission, tests)
+      : await executor.execute(submission);
 
     const executionTime = Date.now() - startTime;
 
@@ -81,6 +86,20 @@ export async function executeCode(submission) {
       finished_at: new Date().toISOString(),
     };
   }
+}
+
+/**
+ * Run many test cases; executors without support for it run them one by one
+ */
+async function executeTests(executor, submission, tests) {
+  if (executor.executeTests) return executor.executeTests(submission, tests);
+  const seconds = config.execution.testCasesTimeLimit;
+  const outcome = await runTestCases(tests, {
+    runOne: ({ stdin }) => executor.execute({ ...submission, stdin }),
+    stopOnFailure: submission.stop_on_first_failure !== false,
+    seconds,
+  });
+  return summarizeTestCases(tests, outcome, seconds);
 }
 
 /**

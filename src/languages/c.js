@@ -5,5 +5,6 @@ export default {
   source_file: 'main.c',
   compile_cmd: 'gcc -O2 -std=c17 -o main main.c -lm',
   run_cmd: './main',
+  test_runner: 'native',
   image: 'codebox/gcc:9',
 };

@@ -13,6 +13,7 @@ export default {
   source_file: 'Main.java',
   compile_cmd: `javac ${JAVAC_JVM_FLAGS} -cp .:/usr/local/lib/java/* *.java`,
   run_cmd: 'java -cp .:/usr/local/lib/java/* Main',
+  test_runner: 'java',
   image: 'codebox/java:17',
   // Added after `java` by the isolate executor. The JVM cannot see the sandbox's
   // memory limit, so without -Xmx it lets garbage pile up until it is killed.

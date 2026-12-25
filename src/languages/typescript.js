@@ -7,6 +7,7 @@ export default {
   source_file: 'ts-main.ts',
   compile_cmd: 'rm -rf node_modules/@types 2>/dev/null; tsc ts-main.ts --outDir . --esModuleInterop --skipLibCheck --typeRoots /usr/lib/node_modules/@types',
   run_cmd: 'node ts-main.js',
+  test_runner: 'node',
   image: 'codebox/typescript:5',
   ...NODE_RUN_LIMITS,
   // tsc needs ~400MB to load the type system; container must allow this during compilation

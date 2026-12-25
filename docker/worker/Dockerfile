@@ -65,6 +65,14 @@ RUN cd /tmp/javac-warmup \
     && test -s /usr/local/lib/javac.jsa \
     && rm -rf /tmp/javac-warmup
 
+# ── 3e. Runners for submissions with many test cases ────────────────────────
+# Used by src/executor/IsolateExecutor.js; see docker/worker/runners/README.md.
+COPY docker/worker/runners/ /usr/local/lib/codebox/
+RUN cd /usr/local/lib/codebox \
+    && gcc -O2 -Wall -o runmany runmany.c \
+    && javac RunMany.java \
+    && rm runmany.c RunMany.java README.md
+
 # ── 4. Compile and install isolate (binaries only, skip man pages) ─────────
 # Pinned: this used to clone HEAD, so an upstream change silently broke the
 # image build. isolate needs libseccomp-dev (installed above) for the syscall
