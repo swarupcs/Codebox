@@ -23,6 +23,63 @@ describe('runTestCases', () => {
     assert.deepStrictEqual(outcome.results.map((result) => result.stdout), tests(500).map((test) => test.stdin));
   });
 
+  it('runs big batches as two halves while a slot is free', async () => {
+    const sizes = [];
+    let borrowed = 0;
+    let free = true;
+    const outcome = await runTestCases(tests(1200), {
+      runOne: () => assert.fail('not needed'),
+      runBatch: async (group) => {
+        sizes.push(group.length);
+        if (sizes.length === 5) free = false;
+        // The second half finishes first; the order must not change
+        await new Promise((resolve) => { setTimeout(resolve, sizes.length % 2 ? 1 : 10); });
+        return echoAll(group);
+      },
+      borrowSlot: () => { if (!free) return null; borrowed++; return () => { borrowed--; }; },
+      seconds: 5,
+    });
+    assert.deepStrictEqual(sizes, [10, 50, 50, 250, 250, 590]);
+    assert.strictEqual(borrowed, 0);
+    assert.deepStrictEqual(outcome.results.map((result) => result.stdout), tests(1200).map((test) => test.stdin));
+  });
+
+  it('keeps the right verdicts when a half ends early, and then stops splitting', async () => {
+    for (const bad of [20, 80]) {
+      let borrowed = 0;
+      const outcome = await runTestCases(tests(500), {
+        runOne: async (test) => (Number(test.stdin) === bad ? crash() : echo(test)),
+        runBatch: async (group) => {
+          const at = group.findIndex(({ stdin }) => Number(stdin) === bad);
+          return echoAll(at < 0 ? group : group.slice(0, at));
+        },
+        borrowSlot: () => { borrowed++; return () => {}; },
+        stopOnFailure: false,
+        seconds: 5,
+      });
+      const expected = tests(500).map((_, i) => (i === bad ? 11 : 3));
+      assert.deepStrictEqual([ids(outcome), borrowed], [expected, 1]);
+    }
+  });
+
+  it('waits for the other half and returns the slot when one throws', async () => {
+    let returned = 0;
+    let done = 0;
+    await assert.rejects(runTestCases(tests(300), {
+      runOne: echo,
+      runBatch: async (group) => {
+        if (group.length === 10) return echoAll(group);
+        if (group[0].stdin === '10') throw new Error('no sandbox');
+        await new Promise((resolve) => { setTimeout(resolve, 20); });
+        done++;
+        return echoAll(group);
+      },
+      borrowSlot: () => () => { returned++; },
+      seconds: 5,
+    }), /no sandbox/);
+    assert.deepStrictEqual([returned, done], [1, 1]);
+  });
+
   it('stops at the first failure, or runs the rest', async () => {
     const cases = tests(20);
     cases[3].expected_output = 'x';

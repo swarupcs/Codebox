@@ -564,7 +564,7 @@ ssh -L 3001:localhost:3001 user@your-server
 | `AUTH_TOKEN` | - | **Required.** API authentication token. Compose refuses to start without it. |
 | `DOMAIN` | blank | Blank = plain HTTP on the server IP. Set = automatic HTTPS for that domain. |
 | `EXECUTOR_TYPE` | `auto` | `auto`, `isolate`, `docker`, or `firecracker` |
-| `WORKER_CONCURRENCY` | `4` (dev) / `2` (prod) | Parallel executions per worker |
+| `WORKER_CONCURRENCY` | `4` (dev) / `2` (prod) | Parallel executions per worker; keep it at the number of CPUs. A C, C++ or Python submission with 60+ `test_cases` also uses a free slot |
 | `COMPILE_CACHE_MAX_MB` | `512` | Disk space for reusing compiled code across test cases (isolate only) |
 | `MAX_TEST_CASES` | `1000` | Most `test_cases` in one submission (API) |
 | `TEST_CASES_TIME_LIMIT` | `20` | Seconds for all `test_cases` of a submission together (worker) |

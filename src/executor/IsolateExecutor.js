@@ -43,13 +43,15 @@ const MAX_BATCH_OUTPUT_KB = MAX_TOTAL_OUTPUT_KB + 1024;
  * Runners in the worker image that feed many test cases to one process
  * (docker/worker/runners/README.md).
  *   isolated      every case has its own process, so its verdicts are final
+ *   splits        two halves of a batch at once are faster than one batch: starting
+ *                 a second runtime costs little compared to the cases
  *   extraMemoryKb memory the runner itself needs
  *   unsupported   code that needs a process of its own (raw stdin, exit hooks, ...)
  */
 const RUNNERS_DIR = '/usr/local/lib/codebox';
 const TEST_RUNNERS = {
-  native: { isolated: true, extraMemoryKb: 4096 },
-  python: { extraMemoryKb: 8192 },
+  native: { isolated: true, splits: true, extraMemoryKb: 4096 },
+  python: { splits: true, extraMemoryKb: 8192 },
   java: {
     extraMemoryKb: 16384,
     unsupported: /FileDescriptor|\/dev\/|\/proc\/|System\s*\.\s*console|inheritedChannel|ProcessBuilder|\.\s*exec\s*\(|addShutdownHook|SecurityManager/,
@@ -159,12 +161,45 @@ class IsolateExecutor {
       dir: config.compileCache.dir,
       maxBytes: config.compileCache.maxMb * 1024 * 1024,
     });
+    // Jobs and borrowed slots in use, out of config.worker.concurrency
+    this.slotsInUse = 0;
+  }
+
+  /**
+   * A second slot for a job with many test cases, or null if none is free.
+   * A job that arrives meanwhile still starts at once, sharing the CPUs until
+   * the batch is done.
+   */
+  borrowSlot() {
+    if (this.slotsInUse >= config.worker.concurrency) return null;
+    this.slotsInUse++;
+    return () => { this.slotsInUse--; };
+  }
+
+  async withSlot(fn) {
+    this.slotsInUse++;
+    try {
+      return await fn();
+    } finally {
+      this.slotsInUse--;
+    }
+  }
+
+  execute(submission) {
+    return this.withSlot(() => this.executeOne(submission));
+  }
+
+  /**
+   * Execute a submission against many test cases, compiling it at most once.
+   */
+  executeTests(submission, tests) {
+    return this.withSlot(() => this.executeMany(submission, tests));
   }
 
   /**
    * Execute a submission inside an isolate sandbox.
    */
-  async execute(submission) {
+  async executeOne(submission) {
     const { language } = submission;
 
     try {
@@ -197,17 +232,14 @@ class IsolateExecutor {
     }
   }
 
-  /**
-   * Execute a submission against many test cases, compiling it at most once.
-   */
-  async executeTests(submission, tests) {
+  async executeMany(submission, tests) {
     const seconds = config.execution.testCasesTimeLimit;
     const options = { stopOnFailure: submission.stop_on_first_failure !== false, seconds };
     const { language } = submission;
     const runner = TEST_RUNNERS[language.test_runner];
 
     if (!runner || !submission.source_code) {
-      const runOne = ({ stdin }) => this.execute({ ...submission, stdin });
+      const runOne = ({ stdin }) => this.executeOne({ ...submission, stdin });
       return summarizeTestCases(tests, await runTestCases(tests, { ...options, runOne }), seconds);
     }
 
@@ -225,7 +257,8 @@ class IsolateExecutor {
       const runOne = ({ stdin }) => inBox(stdin, (boxId, workDir) => this.run(boxId, workDir, submission));
       const runBatch = runner.unsupported?.test(submission.source_code) ? null
         : (group, left) => this.runBatch(inBox, submission, runner, group, left);
-      const outcome = await runTestCases(tests, { ...options, runOne, runBatch, isolated: runner.isolated });
+      const borrowSlot = runner.splits ? () => this.borrowSlot() : null;
+      const outcome = await runTestCases(tests, { ...options, runOne, runBatch, borrowSlot, isolated: runner.isolated });
       logger.info({
         event: 'test_cases_completed',
         token: submission.token,

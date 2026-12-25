@@ -12,6 +12,11 @@ const COMPILATION_ERROR = 6;
 // not run all the remaining cases first.
 const BATCH_SIZES = [10, 100];
 
+// Batches from this size on are run as two halves if a job slot is free
+const MIN_SPLIT = 50;
+// ...up to this many cases at a time, so that a borrowed slot is soon given back
+const MAX_SPLIT = 500;
+
 // How many failures of the fast path are double-checked in a clean process.
 // If the checks agree, the rest are taken as they are.
 const MAX_CHECKS = 3;
@@ -35,14 +40,18 @@ export function gradeTest(result, test) {
  * failures are confirmed with `runOne`, so sharing a process between cases can
  * never turn a right answer into a wrong verdict.
  *
+ * `borrowSlot()`, if given, returns a function that gives the slot back, or
+ * null when none is free. With a slot, a batch runs as two halves at once.
+ *
  * Returns { results, timedOut }; results stop early at the first failure (when
  * stopOnFailure), at a compile error, at the total output limit, or when
  * `seconds` have passed.
  */
-export async function runTestCases(tests, { runOne, runBatch = null, isolated = false, stopOnFailure = true, seconds }) {
+export async function runTestCases(tests, { runOne, runBatch = null, borrowSlot = null, isolated = false, stopOnFailure = true, seconds }) {
   const deadline = Date.now() + seconds * 1000;
   const results = [];
   let batch = runBatch;
+  let split = borrowSlot;
   let batches = 0;
   let checks = 0;
   let stalls = 0;
@@ -72,8 +81,17 @@ export async function runTestCases(tests, { runOne, runBatch = null, isolated = 
 
     if (batch) {
       const size = BATCH_SIZES[batches++] ?? tests.length;
-      const group = tests.slice(results.length, results.length + size);
-      const finished = await batch(group, left);
+      let group = tests.slice(results.length, results.length + size);
+      const returnSlot = group.length >= MIN_SPLIT ? split?.() : null;
+      let finished;
+      if (returnSlot) {
+        group = group.slice(0, MAX_SPLIT);
+        finished = await runHalves(batch, group, left, returnSlot);
+        // Something in there ends batches early, which wastes the second half
+        if (finished.length < group.length) split = null;
+      } else {
+        finished = await batch(group, left);
+      }
       stalls = finished.length ? 0 : stalls + 1;
       if (stalls >= MAX_STALLS) batch = null;
 
@@ -98,6 +116,20 @@ export async function runTestCases(tests, { runOne, runBatch = null, isolated = 
     if (add(gradeTest(await runOne(test), test))) return { results, timedOut: false };
   }
   return { results, timedOut: false };
+}
+
+/**
+ * Run a batch as two halves at once. Returns the leading finished results, so
+ * the second half only counts if the first one is complete.
+ */
+async function runHalves(batch, group, seconds, returnSlot) {
+  const middle = Math.ceil(group.length / 2);
+  const second = (async () => batch(group.slice(middle), seconds))().finally(returnSlot);
+  // allSettled: both sandboxes must be done with before an error ends the job
+  const halves = await Promise.allSettled([batch(group.slice(0, middle), seconds), second]);
+  for (const half of halves) if (half.status === 'rejected') throw half.reason;
+  const [first, rest] = halves.map((half) => half.value);
+  return first.length === middle ? [...first, ...rest] : first;
 }
 
 /**
