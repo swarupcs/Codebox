@@ -7,10 +7,12 @@ services:
     environment:
       - NODE_ENV=production
       - REDIS_URL=redis://redis:6379
-      - AUTH_TOKEN=${AUTH_TOKEN}
+      - "AUTH_TOKEN=${AUTH_TOKEN:?AUTH_TOKEN must be set - an empty token disables auth entirely}"
       - PORT=3000
       - BODY_LIMIT=50mb
-      - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-200}
+      # Per client IP per minute. A backend sends one request per test case for
+      # all of its users from a single IP, so this has to be generous.
+      - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-6000}
     expose:
       - "3000"
     depends_on:
@@ -27,7 +29,8 @@ services:
       - NODE_ENV=production
       - REDIS_URL=redis://redis:6379
       - EXECUTOR_TYPE=isolate
-      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-6}
+      # About one job per vCPU; more makes jobs compete and skews time limits.
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-2}
       - DEFAULT_MEMORY_LIMIT=${DEFAULT_MEMORY_LIMIT:-256000}
       - MAX_MEMORY_LIMIT=${MAX_MEMORY_LIMIT:-512000}
       - RESULT_CACHE_TTL=${RESULT_CACHE_TTL:-1800}

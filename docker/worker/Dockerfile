@@ -33,7 +33,9 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
     && rm -rf /var/lib/apt/lists/*
 
 # ── 3. TypeScript compiler ──────────────────────────────────────────────────
-RUN npm install -g typescript @types/node@20
+# Pinned: major versions change which programs compile (strict defaults, Node
+# types), so an unpinned rebuild could start rejecting code that used to pass.
+RUN npm install -g typescript@7.1.2 @types/node@20
 
 # ── 3a. C++ libraries (nlohmann/json) ─────────────────────────────────────
 RUN curl -fsSL https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp \
