@@ -44,6 +44,25 @@ RUN mkdir -p /usr/local/lib/java \
     && curl -fsSL https://repo1.maven.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0.jar \
        -o /usr/local/lib/java/gson.jar
 
+# ── 3c. Precompiled <bits/stdc++.h> ─────────────────────────────────────────
+# Used through -I/usr/local/include/pch in src/languages/cpp.js. The flags here
+# must match that compile_cmd: on any mismatch g++ silently falls back to the
+# normal header, which is correct but slow.
+RUN mkdir -p /usr/local/include/pch/bits \
+    && g++ -O2 -std=c++17 -x c++-header \
+       "$(find /usr/include -path '*/bits/stdc++.h' -print -quit)" \
+       -o /usr/local/include/pch/bits/stdc++.h.gch
+
+# ── 3d. Class-data archive for faster javac startup ─────────────────────────
+# Used through -XX:SharedArchiveFile in src/languages/java.js.
+COPY docker/worker/JavacWarmup.java /tmp/javac-warmup/
+RUN cd /tmp/javac-warmup \
+    && javac -J-XX:ArchiveClassesAtExit=/usr/local/lib/javac.jsa \
+       -J-XX:TieredStopAtLevel=1 -J-XX:+UseSerialGC \
+       -cp '.:/usr/local/lib/java/*' JavacWarmup.java \
+    && test -s /usr/local/lib/javac.jsa \
+    && rm -rf /tmp/javac-warmup
+
 # ── 4. Compile and install isolate (binaries only, skip man pages) ─────────
 # Pinned: this used to clone HEAD, so an upstream change silently broke the
 # image build. isolate needs libseccomp-dev (installed above) for the syscall

@@ -60,6 +60,7 @@ services:
       - DEFAULT_MEMORY_LIMIT=${DEFAULT_MEMORY_LIMIT:-256000}
       - MAX_MEMORY_LIMIT=${MAX_MEMORY_LIMIT:-512000}
       - RESULT_CACHE_TTL=${RESULT_CACHE_TTL:-1800}
+      - COMPILE_CACHE_MAX_MB=${COMPILE_CACHE_MAX_MB:-512}
     depends_on:
       - redis
     restart: always

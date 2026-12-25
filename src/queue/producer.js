@@ -2,10 +2,18 @@ import { Queue } from 'bullmq';
 import Redis from 'ioredis';
 import config from '../utils/config.js';
 import logger from '../utils/logger.js';
+import { FINISHED_CHANNEL } from './channels.js';
 
 // Redis connection
 let redis = null;
 let submissionQueue = null;
+
+// Separate connection: a subscribed Redis connection cannot run other commands
+let subscriber = null;
+const finishListeners = new Map(); // token -> Set of callbacks
+
+// Safety net for a missed message (e.g. Redis reconnecting)
+const FINISH_RECHECK_MS = 1000;
 
 /**
  * Initialize Redis and BullMQ queue
@@ -22,6 +30,15 @@ export async function initializeQueue() {
   redis.on('connect', () => {
     logger.info('Connected to Redis');
   });
+
+  subscriber = redis.duplicate();
+  subscriber.on('error', (err) => {
+    logger.error({ err }, 'Redis subscriber connection error');
+  });
+  subscriber.on('message', (channel, token) => {
+    finishListeners.get(token)?.forEach((notify) => notify());
+  });
+  await subscriber.subscribe(FINISHED_CHANNEL);
 
   submissionQueue = new Queue('submissions', {
     connection: redis,
@@ -98,6 +115,47 @@ export async function getSubmission(token) {
   if (!data) return null;
 
   return JSON.parse(data);
+}
+
+/**
+ * Wait until a submission has finished.
+ * Returns its current state if it is still running after maxWait.
+ */
+export async function waitForSubmission(token, maxWait = 30000) {
+  const deadline = Date.now() + maxWait;
+  let finished = false;
+  let wake = () => {};
+  const notify = () => {
+    finished = true;
+    wake();
+  };
+
+  // Listen before the first read, so a result landing in between is not missed
+  const listeners = finishListeners.get(token) || new Set();
+  listeners.add(notify);
+  finishListeners.set(token, listeners);
+
+  try {
+    for (;;) {
+      finished = false;
+      const submission = await getSubmission(token);
+      const remaining = deadline - Date.now();
+      if (submission?.status?.id > 2 || remaining <= 0) return submission;
+
+      if (!finished) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, Math.min(FINISH_RECHECK_MS, remaining));
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    }
+  } finally {
+    listeners.delete(notify);
+    if (listeners.size === 0) finishListeners.delete(token);
+  }
 }
 
 /**
@@ -186,6 +244,9 @@ export async function closeQueue() {
   if (submissionQueue) {
     await submissionQueue.close();
   }
+  if (subscriber) {
+    await subscriber.quit();
+  }
   if (redis) {
     await redis.quit();
   }
@@ -198,6 +259,7 @@ export default {
   getQueue,
   addSubmission,
   getSubmission,
+  waitForSubmission,
   updateSubmission,
   deleteSubmission,
   getQueueStats,

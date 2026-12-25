@@ -530,6 +530,7 @@ ssh -L 3001:localhost:3001 user@your-server
 | `DOMAIN` | blank | Blank = plain HTTP on the server IP. Set = automatic HTTPS for that domain. |
 | `EXECUTOR_TYPE` | `auto` | `auto`, `isolate`, `docker`, or `firecracker` |
 | `WORKER_CONCURRENCY` | `4` (dev) / `2` (prod) | Parallel executions per worker |
+| `COMPILE_CACHE_MAX_MB` | `512` | Disk space for reusing compiled code across test cases (isolate only) |
 | `WORKER_CPUS` | `1.5` | Must not exceed the host's vCPU count |
 | `WORKER_MEMORY` | `4G` | Worker container memory limit |
 | `DEFAULT_CPU_TIME_LIMIT` | `5` | Seconds |

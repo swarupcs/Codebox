@@ -34,6 +34,13 @@ const config = {
     concurrency: parseInt(process.env.WORKER_CONCURRENCY) || 4,
   },
 
+  // Compiled output reused across test cases (isolate executor). Wiped when the
+  // worker starts, so the directory must not be shared between workers.
+  compileCache: {
+    dir: process.env.COMPILE_CACHE_DIR || '/var/cache/codebox/compile',
+    maxMb: parseInt(process.env.COMPILE_CACHE_MAX_MB) || 512,
+  },
+
   cache: {
     resultTtl: parseInt(process.env.RESULT_CACHE_TTL) || 3600,
   },

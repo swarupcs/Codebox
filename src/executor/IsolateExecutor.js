@@ -1,14 +1,19 @@
 import { execFile } from 'child_process';
+import { createHash } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
 import logger from '../utils/logger.js';
 import config from '../utils/config.js';
 import { getStatusById } from '../languages/index.js';
+import CompileCache from './CompileCache.js';
 
 const execFileAsync = promisify(execFile);
 
 const MULTI_FILE_LANGUAGE_ID = 89;
+
+// Per-run files the worker keeps in /box; never part of a cached compile.
+const IO_FILES = ['_stdin.txt', '_stdout.txt', '_stderr.txt'];
 
 // Atomic box-ID counter (0-999). Safe in single-threaded Node.js event loop.
 let nextBoxId = 0;
@@ -19,96 +24,26 @@ function allocateBoxId() {
 }
 
 class IsolateExecutor {
+  constructor() {
+    this.compileCache = new CompileCache({
+      dir: config.compileCache.dir,
+      maxBytes: config.compileCache.maxMb * 1024 * 1024,
+    });
+  }
+
   /**
    * Execute a submission inside an isolate sandbox.
    */
   async execute(submission) {
-    const boxId = allocateBoxId();
     const { language } = submission;
-    let boxDir = null;
 
     try {
-      // ── Init sandbox ─────────────────────────────────────────────────
-      const { stdout: initOut } = await execFileAsync('isolate', [
-        '--init', `--box-id=${boxId}`, '--cg',
-      ]);
-      boxDir = initOut.trim();                     // e.g. /var/local/lib/isolate/0
-      const workDir = path.join(boxDir, 'box');    // host path: <root>/box/ maps to /box inside sandbox
-
-      // ── Write source code (skip if empty or multi-file) ────────────
-      if (submission.source_code && language.source_file) {
-        await fs.writeFile(path.join(workDir, language.source_file), submission.source_code);
+      // Without source_code the ZIP may carry its own run script, which is only
+      // known after extraction, so those submissions are not cached.
+      if (language.compile_cmd && submission.source_code) {
+        return await this.executeCompiled(submission);
       }
-
-      // ── Write stdin ─────────────────────────────────────────────────
-      const stdinPath = path.join(workDir, '_stdin.txt');
-      await fs.writeFile(stdinPath, submission.stdin || '');
-
-      // ── Extract additional files (ZIP) ──────────────────────────────
-      if (submission.additional_files) {
-        await this.extractAdditionalFiles(workDir, submission);
-      }
-
-      // ── Multi-file program: language 89 or ZIP with run script ─────
-      if (language.id === MULTI_FILE_LANGUAGE_ID) {
-        return await this.executeMultiFile(boxId, workDir, submission);
-      }
-      // Detect multi-file mode: empty source_code + additional_files with run script
-      if (!submission.source_code && submission.additional_files) {
-        for (const name of ['run', 'run.sh']) {
-          try {
-            await fs.access(path.join(workDir, name));
-            return await this.executeMultiFile(boxId, workDir, submission);
-          } catch { /* try next */ }
-        }
-      }
-
-      // ── Compile if needed ───────────────────────────────────────────
-      if (language.compile_cmd) {
-        let compileCmd = language.compile_cmd;
-        if (submission.compiler_options) {
-          compileCmd += ` ${submission.compiler_options}`;
-        }
-        const compileResult = await this.runIsolate(boxId, workDir, {
-          cmd: compileCmd,
-          timeLimit: config.execution.compileCpuTimeLimit,
-          wallTimeLimit: config.execution.compileWallTimeLimit,
-          memoryLimit: Math.max(submission.memory_limit, language.min_memory || 0),
-          processes: submission.max_processes_and_or_threads,
-        });
-
-        if (compileResult.exitCode !== 0 || compileResult.isoStatus) {
-          return {
-            status: getStatusById(6),
-            compile_output: compileResult.stderr || compileResult.stdout || compileResult.message,
-            time: null,
-            wall_time: null,
-            memory: null,
-            stdout: null,
-            stderr: null,
-            exit_code: compileResult.exitCode,
-            exit_signal: compileResult.exitSignal,
-          };
-        }
-      }
-
-      // ── Run ─────────────────────────────────────────────────────────
-      let runCmd = language.run_cmd;
-      if (submission.command_line_arguments) {
-        runCmd += ` ${submission.command_line_arguments}`;
-      }
-
-      const result = await this.runIsolate(boxId, workDir, {
-        cmd: runCmd,
-        stdinFile: stdinPath,
-        timeLimit: submission.cpu_time_limit,
-        wallTimeLimit: submission.wall_time_limit,
-        memoryLimit: submission.memory_limit,
-        processes: submission.max_processes_and_or_threads,
-        fsize: submission.max_file_size || 1024,
-      });
-
-      return this.buildResult(result, submission);
+      return await this.withBox((boxId, workDir) => this.executeInBox(boxId, workDir, submission));
     } catch (error) {
       logger.error({
         event: 'isolate_execution_error',
@@ -127,12 +62,194 @@ class IsolateExecutor {
         exit_code: null,
         exit_signal: null,
       };
+    }
+  }
+
+  /**
+   * Init a sandbox, hand it to `fn`, and always clean it up.
+   */
+  async withBox(fn) {
+    const boxId = allocateBoxId();
+    try {
+      const { stdout: initOut } = await execFileAsync('isolate', [
+        '--init', `--box-id=${boxId}`, '--cg',
+      ]);
+      const boxDir = initOut.trim();               // e.g. /var/local/lib/isolate/0
+      const workDir = path.join(boxDir, 'box');    // host path: <root>/box/ maps to /box inside sandbox
+      return await fn(boxId, workDir);
     } finally {
-      // Always clean up the box
       try {
         await execFileAsync('isolate', ['--cleanup', `--box-id=${boxId}`, '--cg']);
       } catch { /* ignore */ }
     }
+  }
+
+  /**
+   * Compiled language: compile in one sandbox (or reuse an earlier compile),
+   * then run in a fresh one. The cached files are saved before any submitted
+   * code has run and are only ever copied out, so a run cannot alter them.
+   */
+  async executeCompiled(submission) {
+    return this.compileCache.use(
+      this.compileKey(submission),
+      (cacheDir) => this.withBox(async (boxId, workDir) => {
+        await this.writeInputs(workDir, { ...submission, stdin: '' });
+        const { failure, cacheable } = await this.compile(boxId, workDir, submission);
+        if (!failure) {
+          await Promise.all(IO_FILES.map((name) => fs.rm(path.join(workDir, name), { force: true })));
+          await this.copyDir(workDir, cacheDir);
+        }
+        return { failure, cacheable };
+      }),
+      async ({ dir, failure, hit }) => {
+        logger.info({ event: 'compile_cache', token: submission.token, hit });
+        if (failure) return { ...failure };
+
+        return this.withBox(async (boxId, workDir) => {
+          // stdin goes first: the cache never contains IO_FILES, so nothing
+          // from the submission (e.g. a symlink) can redirect this write.
+          await this.writeStdin(workDir, submission);
+          await this.copyDir(dir, workDir);
+          return this.run(boxId, workDir, submission);
+        });
+      },
+    );
+  }
+
+  /**
+   * Hash of everything that can change the result of a compile.
+   */
+  compileKey(submission) {
+    const { language } = submission;
+    return createHash('sha256').update(JSON.stringify([
+      language.source_file,
+      language.compile_cmd,
+      submission.source_code,
+      submission.compiler_options || null,
+      submission.additional_files || null,
+      this.compileMemoryLimit(submission),
+      submission.max_processes_and_or_threads,
+    ])).digest('hex');
+  }
+
+  compileMemoryLimit(submission) {
+    return Math.max(submission.memory_limit, submission.language.min_memory || 0);
+  }
+
+  /**
+   * Everything in a single sandbox: interpreted languages and ZIP-only submissions.
+   */
+  async executeInBox(boxId, workDir, submission) {
+    const { language } = submission;
+
+    await this.writeInputs(workDir, submission);
+
+    // ── Multi-file program: language 89 or ZIP with run script ─────
+    if (language.id === MULTI_FILE_LANGUAGE_ID) {
+      return await this.executeMultiFile(boxId, workDir, submission);
+    }
+    // Detect multi-file mode: empty source_code + additional_files with run script
+    if (!submission.source_code && submission.additional_files) {
+      for (const name of ['run', 'run.sh']) {
+        try {
+          await fs.access(path.join(workDir, name));
+          return await this.executeMultiFile(boxId, workDir, submission);
+        } catch { /* try next */ }
+      }
+    }
+
+    if (language.compile_cmd) {
+      const { failure } = await this.compile(boxId, workDir, submission);
+      if (failure) return failure;
+    }
+
+    return this.run(boxId, workDir, submission);
+  }
+
+  /**
+   * Write source code, stdin and additional files into a sandbox.
+   */
+  async writeInputs(workDir, submission) {
+    const { language } = submission;
+
+    // Skip if empty or multi-file
+    if (submission.source_code && language.source_file) {
+      await fs.writeFile(path.join(workDir, language.source_file), submission.source_code);
+    }
+    await this.writeStdin(workDir, submission);
+    if (submission.additional_files) {
+      await this.extractAdditionalFiles(workDir, submission);
+    }
+  }
+
+  async writeStdin(workDir, submission) {
+    await fs.writeFile(path.join(workDir, '_stdin.txt'), submission.stdin || '');
+  }
+
+  /**
+   * Copy a directory's contents, keeping modes and symlinks (never following them).
+   */
+  async copyDir(from, to) {
+    await execFileAsync('cp', ['-a', `${from}/.`, to]);
+  }
+
+  /**
+   * Compile the submission in place.
+   * Returns { failure, cacheable }; failure is null on success. Timeouts, kills
+   * and out-of-memory depend on load, so those failures are not cacheable.
+   */
+  async compile(boxId, workDir, submission) {
+    let compileCmd = submission.language.compile_cmd;
+    if (submission.compiler_options) {
+      compileCmd += ` ${submission.compiler_options}`;
+    }
+    const result = await this.runIsolate(boxId, workDir, {
+      cmd: compileCmd,
+      timeLimit: config.execution.compileCpuTimeLimit,
+      wallTimeLimit: config.execution.compileWallTimeLimit,
+      memoryLimit: this.compileMemoryLimit(submission),
+      processes: submission.max_processes_and_or_threads,
+    });
+
+    if (result.exitCode === 0 && !result.isoStatus) {
+      return { failure: null, cacheable: true };
+    }
+    return {
+      cacheable: result.isoStatus === 'RE' && !result.oomKilled,
+      failure: {
+        status: getStatusById(6),
+        compile_output: result.stderr || result.stdout || result.message,
+        time: null,
+        wall_time: null,
+        memory: null,
+        stdout: null,
+        stderr: null,
+        exit_code: result.exitCode,
+        exit_signal: result.exitSignal,
+      },
+    };
+  }
+
+  /**
+   * Run the (already compiled) program against the submission's stdin.
+   */
+  async run(boxId, workDir, submission) {
+    let runCmd = submission.language.run_cmd;
+    if (submission.command_line_arguments) {
+      runCmd += ` ${submission.command_line_arguments}`;
+    }
+
+    const result = await this.runIsolate(boxId, workDir, {
+      cmd: runCmd,
+      stdinFile: path.join(workDir, '_stdin.txt'),
+      timeLimit: submission.cpu_time_limit,
+      wallTimeLimit: submission.wall_time_limit,
+      memoryLimit: submission.memory_limit,
+      processes: submission.max_processes_and_or_threads,
+      fsize: submission.max_file_size || 1024,
+    });
+
+    return this.buildResult(result, submission);
   }
 
   /**
@@ -286,6 +403,7 @@ class IsolateExecutor {
       exitCode: 0,
       exitSignal: null,
       isoStatus: null,
+      oomKilled: false,
       message: null,
     };
 
@@ -306,6 +424,7 @@ class IsolateExecutor {
         exitCode: meta.exitcode ? parseInt(meta.exitcode) : 0,
         exitSignal: meta.exitsig ? parseInt(meta.exitsig) : null,
         isoStatus: meta.status || null,   // RE, SG, TO, XX
+        oomKilled: 'cg-oom-killed' in meta,
         message: meta.message || null,
       };
     } catch {

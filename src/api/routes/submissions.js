@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { validateSubmission, validateBatchSubmission, sanitizeCompilerOptions, sanitizeCommandLineArgs } from '../middleware/validation.js';
-import { addSubmission, getSubmission, deleteSubmission } from '../../queue/producer.js';
+import { addSubmission, getSubmission, waitForSubmission, deleteSubmission } from '../../queue/producer.js';
 import { getLanguageById, getStatusById } from '../../languages/index.js';
 import { decodeIfNeeded, encodeIfNeeded } from '../../utils/base64.js';
 import logger from '../../utils/logger.js';
@@ -60,25 +60,6 @@ function formatSubmission(submission, options = {}) {
   };
 
   return filterFields(result, fields);
-}
-
-/**
- * Wait for submission result with polling
- */
-async function waitForResult(token, maxWait = 30000) {
-  const start = Date.now();
-  const pollInterval = 100;
-
-  while (Date.now() - start < maxWait) {
-    const result = await getSubmission(token);
-    if (result && result.status && result.status.id > 2) {
-      return result;
-    }
-    await new Promise(resolve => setTimeout(resolve, pollInterval));
-  }
-
-  // Return current state if timeout
-  return await getSubmission(token);
 }
 
 /**
@@ -256,7 +237,7 @@ router.post('/', validateSubmission, async (req, res, next) => {
 
     if (wait) {
       // Wait for result
-      const result = await waitForResult(submission.token);
+      const result = await waitForSubmission(submission.token);
       res.status(201).json(formatSubmission(result, { base64Encoded, fields }));
     } else {
       // Return immediately with token

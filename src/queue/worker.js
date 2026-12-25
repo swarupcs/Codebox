@@ -4,6 +4,7 @@ import config from '../utils/config.js';
 import logger from '../utils/logger.js';
 import { executeCode, compareOutput } from './jobs/executeCode.js';
 import { getStatusById } from '../languages/index.js';
+import { FINISHED_CHANNEL } from './channels.js';
 
 let redis = null;
 let worker = null;
@@ -17,6 +18,19 @@ async function updateSubmissionResult(token, result) {
     config.cache.resultTtl,
     JSON.stringify(result)
   );
+}
+
+/**
+ * Store the final result, then wake any API request waiting for it
+ */
+async function finishSubmission(token, result) {
+  await updateSubmissionResult(token, result);
+  try {
+    await redis.publish(FINISHED_CHANNEL, token);
+  } catch (error) {
+    // Waiters re-check on their own; a lost wake-up must not re-run the job
+    logger.warn({ event: 'finish_publish_failed', token, error: error.message });
+  }
 }
 
 /**
@@ -79,7 +93,7 @@ async function processJob(job) {
   }
 
   // Store final result
-  await updateSubmissionResult(token, result);
+  await finishSubmission(token, result);
 
   // Send callback if configured
   if (submission.callback_url) {
